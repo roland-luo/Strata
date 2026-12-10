@@ -7,7 +7,8 @@ machine. Sustained 200 tokens/s was not verified.
 
 The December 9–10, 2026 measurements used one RTX 3080 20 GB at a 280 W power limit and an Intel Xeon E5-2673 v3.
 The final comparison and HTTP retest used the installed CUDA `q4_lite` engine 0.1.77 with one request at a time.
-The [Qwen4 optimization research issue](https://github.com/Niko1221/Strata/issues/8454) tracks related experiments.
+The [benchmark issue](https://github.com/Niko1221/Strata/issues/9140) records this run. The
+[Qwen4 optimization research issue](https://github.com/Niko1221/Strata/issues/8454) tracks related experiments.
 
 ## The saved preset
 

@@ -4,6 +4,10 @@ Opt-in: `STRATA_QSA_ROWS=1` (exactly `1`). Unset the engine runs the kernels it 
 decode (calls of `qsa_block_scores` without `active_blocks` and with up to 4 queries); the prompt path and HIP are not
 touched. Scores and top-k ids are bitwise the multi kernel's (`qsa_rows_bench --rows` checks it).
 
+With `STRATA_SCORES_HALVE=1` as well, calls of 1-2 queries keep the rows kernel and 3-8 queries take the halve kernel:
+at 131k the rows kernel measured 28.0 / 29.5 us for 1 / 2 queries and halve 31.2 / 30.0, while at 3 / 4 / 6 queries
+halve measured 38.4 / 39.4 / 69.4 us against 44.1 / 53.2 / 115.1. Both kernels return the multi kernel's bits.
+
 ## Why
 
 In a 131k decode the QSA kernel that grows most with the window's rows is `block_scores_multi_kernel`: about 20 us more

@@ -237,8 +237,9 @@ bool run(int fmt) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
+    if (argc == 2 && std::strcmp(argv[1], "--int8") == 0) return run(k::kKvInt8) ? 0 : 1;
     const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), d = run(k::kKvHybrid);
     if (!a || !b || !c || !d) ++g_fail;
     std::printf(g_fail ? "FAIL\n" : "PASS\n");

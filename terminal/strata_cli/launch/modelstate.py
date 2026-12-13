@@ -178,7 +178,9 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
             fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
             p = Path(model_path)
             own_dir = p if p.is_dir() else p.parent
-            if wants_pictures and not reader_present(catalog, family, [data, *data_places(catalog, data)], own=own_dir):
+            local_qwen4_reader = (wants_pictures and family == qwen4_family.FAMILY and fam_mod.is_gguf_build(model)
+                                  and any(f.is_file() for f in own_dir.glob("mmproj-*.gguf")))
+            if wants_pictures and not local_qwen4_reader and not reader_present(catalog, family, [data, *data_places(catalog, data)], own=own_dir):
                 st.parts.append(Part("mmproj", "the picture reader", round(fam_mod.FILES[fam_mod.VISION_FILE][0] / 1e9, 2)))
             return st
         first = _first_gguf(Path(model_path))

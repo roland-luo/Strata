@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::kernels {
 namespace {
@@ -86,6 +87,17 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
+// The clock hand is in range, and a sweep advances by at most RT <= n_slots.
+template <int PageSize>
+__device__ __forceinline__ int sweep_slot(int hand, int offset, int slots) {
+    if constexpr (PageSize == 4) {
+        const unsigned next = (unsigned) hand + (unsigned) offset;
+        return (int) (next < (unsigned) slots ? next : next - (unsigned) slots);
+    }
+    return (int) (((long long) hand + offset) % slots);
+}
+
+template <int PageSize = 0>
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
                                              const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
     __shared__ int s_nmiss, s_lookups, s_cut;
@@ -99,8 +111,9 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         const int width = steps[q * kStepCount + kStepWidth];
         const int32_t* qi = ids + (long long) q * cap;
         for (int i = threadIdx.x; i < width; i += RT) {
-            const int b = qi[i] / page_size;
-            if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
+            const int divisor = PageSize != 0 ? PageSize : page_size;
+            const int b = qi[i] / divisor;
+            if (i > 0 && qi[i - 1] / divisor == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
             const int sl = m.page_table[b];
             if (sl >= 0) {
@@ -118,7 +131,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int need = s_nmiss, n = (int) m.n_slots;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
-        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        const int j = sweep_slot<PageSize>(hand, (int) threadIdx.x, n);
         const bool mine = m.slot_stamp[j] == epoch;
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
@@ -136,7 +149,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
             m.slot_ref[j] = 0;
         }
         got += total < want ? total : want;
-        hand = (int) (((long long) hand + cut) % n);
+        hand = sweep_slot<PageSize>(hand, cut, n);
         __syncthreads();
     }
     // 3. re-point the table; the copy kernel fills the slots
@@ -164,11 +177,32 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     }
 }
 
+template <int PageSize>
 __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
                                                      const int32_t* __restrict__ steps, int n_q, int cap,
                                                      int page_size) {
-    resolve_body(m, ids, steps, n_q, cap, page_size);
+    resolve_body<PageSize>(m, ids, steps, n_q, cap, page_size);
 }
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+bool resolve_page4_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("STRATA_KV_RESOLVE_PAGE4");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    if (!enabled) return false;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) return false;
+    static thread_local int checked_device = -1;
+    static thread_local bool supported = false;
+    if (device != checked_device) {
+        cudaDeviceProp props{};
+        supported = cudaGetDeviceProperties(&props, device) == cudaSuccess && props.major == 8 && props.minor == 6;
+        checked_device = device;
+    }
+    return supported;
+}
+#endif
 
 // Lean per-kernel parameter structs to stay well within CUDA's 4 KB pass-by-value kernel argument limit.
 struct KvResolveMapGroups {
@@ -281,7 +315,12 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice\n", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (fmt == kKvInt8 && s.page_size == 4 && resolve_page4_enabled())
+        resolve_kernel<4><<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, 4);
+    else
+#endif
+        resolve_kernel<0><<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");

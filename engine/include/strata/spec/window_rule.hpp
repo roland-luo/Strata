@@ -70,6 +70,13 @@ inline bool skip_draft_for_shadow_lookup(bool df2_active, int global_min_match, 
     return false;
 }
 
+inline int df2_confident_drafts(const float* probabilities, int count, double confidence) {
+    int kept = 0;
+    double chain = 1.0;
+    while (kept < count && (chain *= (double) probabilities[kept]) >= confidence) ++kept;
+    return kept;
+}
+
 inline int choose_window(const WindowRuleIn& in) {
     int T = in.start;
     if (cost_window_applies(in.use_mtp, in.spec_cost, in.df2_active, in.first_window)) {
@@ -79,9 +86,7 @@ inline int choose_window(const WindowRuleIn& in) {
         while (T < in.cap && in.dprob[T - 1] >= (float) in.spec_min_p) ++T;
     }
     if (in.df2_active && in.draft_conf > 0.0 && in.dprob != nullptr) {   // DFlash2's own confidence: every draft so far holds
-        T = 1;
-        double chain = 1.0;
-        while (T < in.cap && (chain *= (double) in.dprob[T - 1]) >= in.draft_conf) ++T;
+        T = 1 + df2_confident_drafts(in.dprob, in.cap - 1, in.draft_conf);
     }
     return T;
 }

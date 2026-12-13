@@ -318,6 +318,55 @@ when DFlash2 is not selected):
   both greedy and sampled chat requests, sizes the VRAM reserve before expert placement, and falls back cleanly to MTP (or
   plain decode) with one log line if the pack is missing/damaged or if `--parallel > 1` is explicitly requested.
 
+### 128K decode experiments on CUDA
+
+For one request on the Qwen4 GGUF `strata` engine, `--draft-second-pack PACK` tries the original BF16 selector
+if the `selq4` selector's cumulative confidence ends a window early. Use it with `--draft dflash2`,
+`--draft-tap block-input` and an explicit positive `--draft-conf`. It checks that the packs have the same
+configuration and the same weights outside the selector codebooks, then shares the draft forward pass and KV state.
+The retry takes about 243 MiB for the BF16 codebooks. If the pack cannot be loaded, the primary selector runs.
+The target still verifies the proposed window. The engine logs retries, longer proposals and time spent retrying.
+
+`STRATA_KV_RESOLVE_PAGE4=1` tries a specialized page lookup on CUDA `sm_86` for four-cell pages in streamed INT8 KV.
+`terminal/tools/q5_128k_ab.py` compares these experiments with standalone DFlash2, MTP and plain decode using the same
+Qwen4 model and context size. Its `--quality` check asks for registry facts placed in different parts of the prompt,
+including facts that require joining two entries and questions the registry cannot answer.
+
+### INT8 Tensor Core verify windows on sm_86
+
+The coalesced INT8 Tensor Core dense GEMM (`dense_i8_tc_mmvq`, sm_80 and newer) can cover a verify window from two
+tokens up, but it is not on by default on sm_86. On an RTX 3080 20 GB with UD-Q5_K_XL, DFlash2, `--spec 6` and
+`--kv-resident 65536`, the 8K mixed workload (three interleaved rounds, 512 tokens) decoded 140.4 tok/s median
+against 156.1 with the MMVQ windows at T=2..8. At a 130,424-token prompt (two rounds) it measured 155.4 against
+152.9, inside the run-to-run spread. An earlier sweep reported a gain here, but its `T=2` arm passed a non-numeric
+value to `STRATA_DENSE_I8_TC_MIN_T` and never enabled the kernel, so those numbers describe HC-only. The kernel test
+holds T=1..16 within 1e-4 relative RMS of `native_mmvq`, and the output is not bit-identical to the MMVQ path.
+`STRATA_DENSE_I8_TC_MIN_T=2` opts in; the code default is 9.
+
+### HC-Q8 decode reads on sm_86
+
+The q4_lite Qwen4 CUDA build on sm_86 also reads the hyper-connection down projection with the q4 HC-Q8 kernel and
+combines it with the 4-CTA cluster up read. On the same RTX 3080 20 GB with UD-Q5_K_XL and DFlash2 `--spec 6`, the
+12-request, 256-token sweep decoded 194.5 tok/s pooled against 189.9 (median 197.3 against 190.9, +2.5%). In a quiet
+window the 8K mixed workload (three interleaved rounds) measured 184.4 against 173.5 tok/s pooled, a geometric mean
+of 1.115x; at a 130,424-token prompt (two rounds) it was +4.2% (qa +3.6%, summary +4.7%, code +4.3%). The 120 grounded
+registry questions scored 100 correct against 102, a paired difference of -1.7 points with a 95% interval of
+[-8.9%, +5.7%]; no-answer errors were 0 in both. T=1..7 and the q8_1 image are bit-identical to the released read;
+only T=8 differs, by 1 ULP (1.19e-7, 3e-9 relative). `STRATA_HC_Q8_Q4=0` restores the released read.
+
+### A pinned 128K launch on one RTX 3080 20 GB
+
+The best configuration measured here for Qwen4-35B-A3B UD-Q5_K_XL on one RTX 3080 20 GB is DFlash2 with the
+tuned q4_0 selector pack, `--spec 6`, `--draft-conf 0.35`, `--kv int8`, `--kv-resident 65536`,
+`STRATA_HC_Q8_Q4=1` and `STRATA_DENSE_I8_TC_MIN_T=9` (the Tensor Core window is off; the section above gives
+the measurement). A 12-request, 256-token sweep decoded 197.3 tok/s median (194.5 pooled) in a quiet window; with
+the desktop's Xorg and remote-desktop processes loading the machine (load average about 6) it measured 175.4
+median and 203.4 best. The 8K mixed workload measured 166 to 178 tok/s median over three to four interleaved
+rounds, and a 130,424-token prompt 153 to 166 tok/s. `--no-host-worker` added 4.7% to the 8K mix but took 2.8% off
+the 130K prompt, `STRATA_EXPDEC=1` and `--batch 0` measured no gain, and `STRATA_UBTREE` cannot run past the
+indexer's 2048 top-k window (it stayed linear at 7.5K and gained 4.8% with a wide spread at 1.4K). The card's
+280 W limit is below its 320 W default and is the remaining measured headroom.
+
 AMD (`hip`), Mac (`metal`), Intel (`sycl`), and pre-Turing NVIDIA (`sm_70` V100) are not offered Qwen4 DFlash2 in the
 UI and fall back cleanly to MTP if a config requests it.
 

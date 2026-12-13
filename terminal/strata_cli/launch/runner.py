@@ -3901,6 +3901,8 @@ class Runner:
         """The drafting line of --plan: what drafts, or why not what was asked for. Nothing is changed or downloaded."""
         from strata_control import drafting
         if self.is_qwen4() and str(self.s.drafting or "").strip().lower() != "dflash2":
+            if self.s.mtp == "off":
+                return "Drafting: off"
             return self.intel_qwen4_plan_line() or "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if self.is_ling32():
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"

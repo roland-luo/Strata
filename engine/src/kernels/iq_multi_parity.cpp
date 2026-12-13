@@ -67,6 +67,7 @@ const char* name_of(int t) {
         case 11: return "Q3_K";
         case 12: return "Q4_K";
         case 13: return "Q5_K";
+        case 14: return "Q6_K";
         case 7: return "Q5_1";
         case 8: return "Q8_0";
         default: return "?";
@@ -91,9 +92,9 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
             const uint16_t h2 = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
             std::memcpy(&w[o + 80], &h, 2);
             std::memcpy(&w[o + 82], &h2, 2);
-        } else if (t == 11) {
-            const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));    // Q3_K: d at block end (offset 108)
-            std::memcpy(&w[o + 108], &h, 2);
+        } else if (t == 11 || t == 14) {
+            const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
+            std::memcpy(&w[o + (t == 11 ? 108 : 208)], &h, 2);   // Q3_K / Q6_K: d is at the end of the block
         } else {
             const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));   // 2^-13 .. 2^-6
             std::memcpy(&w[o], &h, 2);
@@ -503,6 +504,7 @@ int main(int argc, char** argv) {
     for (int gu : {19, 29, 16, 17, 22, 18, 21})
         for (int dt : {16, 17, 22, 18, 21}) check_grouped(gu, dt, 2048, 512, s, rng);
     for (int t : {16, 17, 18, 19, 21, 22, 29}) check_mmvq(t, 2048, 67, s, rng);
+    if (k::native_expert_supported(13, 14, 2048, 512)) check_grouped(13, 14, 2048, 512, s, rng);
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);

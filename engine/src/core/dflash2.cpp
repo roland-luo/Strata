@@ -13,6 +13,7 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/spec/window_rule.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -22,7 +23,9 @@
 #include <cstring>
 #include <exception>
 #include <atomic>
+#include <fstream>
 #include <initializer_list>
+#include <sstream>
 #include <stdexcept>
 
 namespace strata::core {
@@ -56,6 +59,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_logd_) cudaFreeHost(h_logd_);
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
     if (!blob_shared_) fr(blob_);
+    fr(retry_books_);
     fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
@@ -349,6 +353,112 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     }
     if (!make_streams(err)) return false;
     return alloc(err);
+}
+
+bool Dflash2Drafter::load_retry_selector(const std::string& primary, const std::string& secondary,
+                                        double confidence, std::string& err) {
+    if (!blob_ || retry_books_ || !(confidence > 0 && confidence <= 1)) {
+        err = "the BF16 selector needs a loaded primary pack and positive --draft-conf";
+        return false;
+    }
+    struct Pack {
+        std::ifstream file;
+        std::vector<std::string> config;
+        std::vector<Tensor> tensors;
+        int64_t data = 0;
+    };
+    auto read_index = [](const std::string& path, Pack& pack) -> bool {
+        pack.file.open(path, std::ios::binary | std::ios::ate);
+        const int64_t size = pack.file.tellg();
+        pack.file.seekg(0);
+        uint32_t header[3]{};
+        if (!pack.file.read(reinterpret_cast<char*>(header), sizeof(header)) || std::memcmp(header, "DF2P", 4) != 0 ||
+            header[1] != 1 || header[2] > (1u << 20) || size < 12 + (int64_t) header[2]) return false;
+        std::string index(header[2], '\0');
+        if (!pack.file.read(index.data(), index.size())) return false;
+        pack.data = 12 + (int64_t) header[2];
+        std::istringstream lines(index);
+        for (std::string line; std::getline(lines, line);) {
+            if (line.compare(0, 4, "cfg ") == 0) pack.config.push_back(line);
+            if (line.compare(0, 2, "t ") != 0) continue;
+            std::istringstream fields(line.substr(2));
+            Tensor tensor;
+            if (!(fields >> tensor.name >> tensor.dtype >> tensor.rows >> tensor.cols >> tensor.off >> tensor.bytes) ||
+                tensor.off > (uint64_t) (size - pack.data) || tensor.bytes > (uint64_t) (size - pack.data) - tensor.off)
+                return false;
+            pack.tensors.push_back(std::move(tensor));
+        }
+        return true;
+    };
+    Pack a, b;
+    if (!read_index(primary, a) || !read_index(secondary, b) || a.config != b.config ||
+        a.tensors.size() != tensors_.size() || a.tensors.size() != b.tensors.size()) {
+        err = "the selector packs are unreadable or have different model metadata";
+        return false;
+    }
+    const size_t book_entries = (size_t) vocab_ * rank_;
+    const Tensor* books[2]{};
+    std::vector<char> left(1 << 20), right(left.size());
+    for (size_t i = 0; i < a.tensors.size(); ++i) {
+        const Tensor& first = a.tensors[i];
+        const Tensor& second = b.tensors[i];
+        if (first.name != second.name || first.rows != second.rows || first.cols != second.cols) {
+            err = "the selector packs have different tensors: " + first.name;
+            return false;
+        }
+        const int book = first.name == "candidate_selector.predecessor_codebook" ? 0 :
+                         first.name == "candidate_selector.successor_codebook" ? 1 : -1;
+        if (book >= 0) {
+            if (first.dtype != "q4_0" || second.dtype != "bf16" || second.bytes != book_entries * sizeof(uint16_t)) {
+                err = "the retry requires a Q4_0 primary selector and its original BF16 codebooks";
+                return false;
+            }
+            books[book] = &second;
+            continue;
+        }
+        bool same = first.dtype == second.dtype && first.bytes == second.bytes;
+        a.file.seekg(a.data + (int64_t) first.off);
+        b.file.seekg(b.data + (int64_t) second.off);
+        for (uint64_t remain = first.bytes; same && remain > 0;) {
+            const size_t n = std::min<uint64_t>(remain, left.size());
+            same = a.file.read(left.data(), n) && b.file.read(right.data(), n) &&
+                   std::memcmp(left.data(), right.data(), n) == 0;
+            remain -= n;
+        }
+        if (!same) {
+            err = "the selector packs differ outside the codebooks: " + first.name;
+            return false;
+        }
+    }
+    if (!books[0] || !books[1]) { err = "the retry selector is missing a codebook"; return false; }
+
+    const OnDevice on_device(device_);
+    uint16_t* device_books = nullptr;
+    const size_t bytes = book_entries * sizeof(uint16_t);
+    if (cudaMalloc((void**) &device_books, 2 * bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "the BF16 selector's codebooks do not fit in VRAM";
+        return false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        b.file.seekg(b.data + (int64_t) books[i]->off);
+        for (size_t offset = 0; offset < bytes;) {
+            const size_t n = std::min(bytes - offset, right.size());
+            if (!b.file.read(right.data(), n) ||
+                cudaMemcpy(reinterpret_cast<char*>(device_books + i * book_entries) + offset,
+                           right.data(), n, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(device_books);
+                (void) cudaGetLastError();
+                err = "could not upload the BF16 selector's codebooks";
+                return false;
+            }
+            offset += n;
+        }
+    }
+    retry_books_ = device_books;
+    retry_confidence_ = confidence;
+    vram_ += 2 * bytes;
+    return true;
 }
 
 bool Dflash2Drafter::make_streams(std::string& err) {
@@ -1467,6 +1577,37 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
         const bool made = i < ndraft_;
         drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
         if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
+    }
+    if (retry_books_ && probs && !tree_mode_) {
+        const int primary = strata::spec::df2_confident_drafts(probs, ndraft_, retry_confidence_);
+        if (primary < ndraft_) {
+            const auto retry_start = Clock::now();
+            ++retry_stats_.attempts;
+            try {
+                // The forward pass, head and context are identical for both packs. Only the selector reads different weights.
+                kernels::df2_select(hsel_, topval_, toptok_, retry_books_, retry_books_ + (size_t) vocab_ * rank_,
+                                    rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs_, false,
+                                    reinterpret_cast<float*>(topscratch_));
+            } catch (const std::exception& e) {
+                err = e.what();
+                return false;
+            }
+            const cudaError_t retry_result = cudaStreamSynchronize(cs_);
+            if (retry_result != cudaSuccess) {
+                err = std::string("dflash2 retry selector: ") + cudaGetErrorString(retry_result);
+                return false;
+            }
+            float retry[kDrafts];
+            for (int i = 0; i < ndraft_; ++i) retry[i] = ((volatile float*) h_out_)[16 + i];
+            if (strata::spec::df2_confident_drafts(retry, ndraft_, retry_confidence_) > primary) {
+                ++retry_stats_.wins;
+                for (int i = 0; i < ndraft_; ++i) {
+                    drafts[i] = ((volatile int32_t*) h_out_)[i];
+                    probs[i] = retry[i];
+                }
+            }
+            retry_stats_.ms += ms_since(retry_start);
+        }
     }
     if (timing_) {
         float ms = 0;

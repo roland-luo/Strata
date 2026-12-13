@@ -1213,7 +1213,7 @@ struct Options {
     std::string mtp_draft_vocab;
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which is not loaded (--draft-fallback mtp loads it too, as the fallback).  Needs --mtp DIR (its draft_vocab.bin), --spec, --draft-model and a native pack; DFlash2 that cannot start is an error unless the fallback is mtp.
-    std::string draft, draft_model;
+    std::string draft, draft_model, draft_second_pack;
     /// --draft-tap output|block-input (with --draft dflash2; CUDA / HIP): which tensor of each target layer the pack reads (core/tap_plan.hpp).
     /// output (the default) is the layer's completed output, the mean of the hc streams - every pinned pack (incoai/Flash-Next).  block-input is the
     /// NEXT layer's input, after its hyper-connection mix and per-stream norm and before attention - the RadixArk/Qwen4-DFlash2 and SGLang taps.
@@ -1420,6 +1420,7 @@ void usage() {
                  "                       mtp = load both, the MTP drafts if DFlash2 cannot start (--draft auto always loads both)\n"
                  "                       (the MTP layer's ~0.9 GiB of VRAM goes to the expert cache; --mtp DIR is still needed for DIR/draft_vocab.bin)\n"
                  "  --draft-conf P       with --draft dflash2: end the window where the product of the selector's probabilities falls below P (default 0.35 on q4_lite desktop Blackwell cc 12.0 (15 GB+) and Ampere cc 8.6, else 0 = --spec-min-p)\n"
+                 "  --draft-second-pack PACK  Qwen4 CUDA single-request serve experiment: retry a short selq4 proposal with the original BF16 selector\n"
                  "  --draft auto         (serve) both drafters stay current; a request picks one: draft=mtp|dflash2, else --draft-rule df2|mtp|learn;\n"
                  "                       MTP requests use --draft-mtp-spec N (default 4) and --draft-mtp-min-p P\n"
                  "  --draft-cap N        the widest verify window with --draft dflash2 (default by card: 8 on Strix Halo / iGPU and on desktop Blackwell cc 12.0 with 15 GB or more, 6 on other Blackwell, --spec as given elsewhere)\n"
@@ -4363,6 +4364,7 @@ int main(int argc, char** argv) {
         else if (a == "--draft-mtp-spec") { o.draft_mtp_spec = std::max(2, std::atoi(next("--draft-mtp-spec"))); o.draft_mtp_spec_set = true; }
         else if (a == "--draft-mtp-min-p") o.draft_mtp_min_p = std::clamp(std::atof(next("--draft-mtp-min-p")), 0.0, 1.0);
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
+        else if (a == "--draft-second-pack") o.draft_second_pack = next("--draft-second-pack");
         else if (a == "--draft-tap") {
             const std::string v = next("--draft-tap");
 #if defined(STRATA_GPU_METAL)
@@ -7060,6 +7062,19 @@ int main(int argc, char** argv) {
         }
     }
     strata::core::Verifier::set_commit_async(!multi_gpu);   // see Verifier::set_commit_async
+    if (!o.draft_second_pack.empty()) {
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_SYCL)
+        if (!o.serve || !native_pack || multi_gpu || o.batch > 0 || o.draft != "dflash2" || o.draft_auto ||
+            o.draft_fallback == "mtp" || !o.draft_tap_block || g.n_embd != 2048 || g.n_layers != 40 ||
+            !o.draft_conf_set || !(o.draft_conf > 0)) {
+            std::fprintf(stderr, "strata generate: --draft-second-pack needs single-request Qwen4 CUDA serve with standalone DFlash2, block-input taps and positive --draft-conf\n");
+            return 2;
+        }
+#else
+        std::fprintf(stderr, "strata generate: --draft-second-pack needs the Qwen4 CUDA engine\n");
+        return 2;
+#endif
+    }
     // --draft-fallback none: the MTP layer is not loaded and every "is there an MTP" test below sees --mtp as absent; DFlash2 drafts alone.  The draft
     // vocabulary file is taken from the --mtp directory first.  Anything DFlash2 cannot do here is an error at start (below), never a silent MTP.
     bool df2_solo = false;
@@ -9022,6 +9037,18 @@ int main(int argc, char** argv) {
             }
             // DFlash2 did not start: the MTP drafts, with its own window (the wider --spec was DFlash2's), when --draft-mtp-spec names it
             if (!use_df2 && o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_SYCL)
+            if (use_df2 && !o.draft_second_pack.empty()) {
+                std::string retry_error;
+                const uint64_t before = df2.vram_bytes();
+                if (df2.load_retry_selector(o.draft_model, o.draft_second_pack, o.draft_conf, retry_error))
+                    std::fprintf(stderr, "strata serve: DFlash2 BF16 selector retry on (%llu MiB, confidence %.2f)\n",
+                                 (unsigned long long) ((df2.vram_bytes() - before) >> 20), o.draft_conf);
+                else
+                    std::fprintf(stderr, "strata serve: DFlash2 BF16 selector retry unavailable (%s); using the primary selector\n",
+                                 retry_error.c_str());
+            }
+#endif
         }
         if (batch_df2_wanted && batch_mtp) {   // the slots' DFlash2 drafters: streams and buffers now (the cache is sized around them); the head binds later
             if (use_df2) {
@@ -23321,6 +23348,9 @@ int main(int argc, char** argv) {
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
             const Clock::time_point d0 = Clock::now();
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_SYCL)
+            const auto retry_start = df2.retry_stats();
+#endif
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
             struct DecSnap {
@@ -24660,6 +24690,13 @@ int main(int argc, char** argv) {
                     }) - 1;
                 if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
+                static const bool log_df2_window = std::getenv("STRATA_DF2_LOG_WINDOW") != nullptr;
+                if (log_df2_window && req_df2 && !from_sfx && !merged && !first_window) {
+                    std::fprintf(stderr, "D2W T %d a %d ms %.3f", T_mtp, a,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                    for (int i = 0; i < 8 && i < (int) dprob.size(); ++i) std::fprintf(stderr, " %.5f", (double) dprob[(size_t) i]);
+                    std::fprintf(stderr, "\n");
+                }
                 if (!from_sfx && !first_window)
                     for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
                 if (strata::core::MtpDrafter::top2_env() && !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {
@@ -24849,6 +24886,14 @@ int main(int argc, char** argv) {
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
             if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_SYCL)
+            if (!o.draft_second_pack.empty()) {
+                const auto stats = df2.retry_stats();
+                std::fprintf(stderr, "strata serve: DFlash2 BF16 selector retry: %lld attempts, %lld longer proposals, %.3f ms\n",
+                             (long long) (stats.attempts - retry_start.attempts),
+                             (long long) (stats.wins - retry_start.wins), stats.ms - retry_start.ms);
+            }
+#endif
             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this
             if (use_df2 && o.draft_auto && bandit_key != 0 && produced_n >= 48 && decode_ms > 0.0) {
                 DraftBandit& b = bandit[bandit_key];
@@ -27029,6 +27074,13 @@ int main(int argc, char** argv) {
             drafts_total += T - 1;
             drafts_ok += a;
             ++accepted_hist[(size_t) a];
+            static const bool log_df2_window = std::getenv("STRATA_DF2_LOG_WINDOW") != nullptr;
+            if (log_df2_window && use_df2 && !from_sfx && !round_is_tree) {
+                std::fprintf(stderr, "D2W T %d a %d ms %.3f", T, a,
+                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                for (int i = 0; i < T - 1; ++i) std::fprintf(stderr, " %.5f", (double) dprob[(size_t) i]);
+                std::fprintf(stderr, "\n");
+            }
             if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; if (sfx_on) sfx.observe(T - 1, a); }
             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
             bool eos = false;

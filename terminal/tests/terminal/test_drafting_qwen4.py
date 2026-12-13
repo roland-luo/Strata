@@ -197,6 +197,31 @@ class Qwen4Dflash2FetchTests(unittest.TestCase):
 
 
 class Qwen4Dflash2ServerArgvTests(unittest.TestCase):
+    def test_import_without_mtp_can_start_with_dflash2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pack = _seed_qwen4_selq4_pack(root)
+            exe = _write_fake_gguf_exe(root)
+            cfg = {
+                "exe": str(exe),
+                "arch": qwen4_family.ARCH,
+                "model_name": "qwen4-35b-a3b-custom-local",
+                "args": ["--pack", str(root / "packs" / "custom"), "--native", str(root / "trunk40.gguf"), "--spec", "2"],
+                "mtp": False,
+            }
+            with (
+                mock.patch.object(drafting, "hardware_for", return_value=("cuda", ["sm_86"])),
+                mock.patch.object(server, "drafting_vram_mib", return_value=20480.0),
+            ):
+                args = server.engine_args({**cfg, "drafting": "dflash2"}, str(exe), announce=False)
+                plain = server.engine_args({**cfg, "drafting": "off"}, str(exe), announce=False)
+            self.assertEqual(args[args.index("--draft-model") + 1], str(pack))
+            self.assertEqual(args[args.index("--draft-tap") + 1], "block-input")
+            self.assertEqual(args[args.index("--spec") + 1], "6")
+            self.assertNotIn("--mtp", args)
+            self.assertNotIn("--draft", plain)
+            self.assertNotIn("--mtp", plain)
+
     def test_not_selected_leaves_both_engines_byte_identical(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

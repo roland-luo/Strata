@@ -50,8 +50,8 @@ def run_setup_over(old: dict, run_install, **kw) -> dict:
     cleaners = []
     real = setup.qwen4_off_cleaner
 
-    def spy(a, loop_on):
-        cleaners.append(real(a, loop_on))
+    def spy(a, loop_on, **kwargs):
+        cleaners.append(real(a, loop_on, **kwargs))
         return cleaners[-1]
     with mock.patch.object(setup, "qwen4_off_cleaner", side_effect=spy):
         rc, written, *_ = run_install(**kw)
@@ -180,6 +180,16 @@ class SetupOff(unittest.TestCase):
             stuck = {"mtp": False, "args": []}
             setup.ling32_off_cleaner(T.ns(mtp=word))(stuck)
             self.assertNotIn("mtp", stuck, word)
+
+    def test_merged_gguf_clears_stale_mtp_without_disabling_dflash2(self):
+        cfg = old_on(["--native", "trunk40.gguf"])
+        cfg["drafting"] = "dflash2"
+        setup.qwen4_off_cleaner(T.ns(), False, mtp_available=False)(cfg)
+        self.assertIs(cfg["mtp"], False)
+        self.assertEqual(cfg["drafting"], "dflash2")
+        self.assertNotIn("--mtp", cfg["args"])
+        for key in (F.MTP_CONFIG_KEY, F.MTP_MODE_KEY, F.MTP_SPEC_CONFIG_KEY):
+            self.assertNotIn(key, cfg)
 
 
 class ServeOff(unittest.TestCase):

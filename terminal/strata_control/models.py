@@ -636,6 +636,21 @@ def _candidate_by_layout(shards: list[Path], tensors: int, payload: int, experts
             "setup_args_hint": ["--family", family, "--model", model, "--gguf-dir", str(shards[0].parent)]}
 
 
+def qwen4_merged_gguf(path: Path) -> bool:
+    """A single Qwen4 GGUF with the trunk and a supported PLE table, without a draft layer."""
+    if SHARD.fullmatch(path.name):
+        return False
+    try:
+        tensors = gguf_preflight.tensor_types(path)
+    except ProfileError:
+        return False
+    ple_type = gguf_preflight.GGML_TYPES.get(tensors.get("per_layer_token_embd.weight"))
+    return (ple_type in {"IQ4_NL", "Q5_0", "Q8_0"}
+            and "blk.0.hc_attn_down_inject.weight" in tensors
+            and "blk.39.ffn_gate_exps.weight" in tensors
+            and not any(name.startswith("blk.40.") for name in tensors))
+
+
 def _already_set_up(shards: list[Path], candidate: dict | None) -> dict | None:
     """Is this model already installed (a run config of any known install names the file) and what was prepared beside it (pack, draft
     layer, picture reader)? Read-only; None when the file set is not one Strata knows."""
@@ -918,6 +933,8 @@ def import_target(picked: str, plan: dict) -> str:
             return picked
     except OSError:
         pass
+    if (plan.get("candidate_selection") or {}).get("basis") == "qwen4_merged_gguf":
+        return plan["files"][0]["path"]
     return plan.get("model_dir") or picked
 
 
@@ -1144,7 +1161,12 @@ def plan_import(raw_path: str) -> dict:
             candidate["launch_only"] = True
             messages.append(f'Hy4-Flash GGUF runs from the terminal in this release: strata launch --family hy4-flash --model-path "{shards[0]}"')
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
-        candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
+        if len(shards) == 1 and observed_experts and observed_experts <= {"Q4_K", "Q6_K"} and qwen4_merged_gguf(shards[0]):
+            from strata_control import qwen4_family
+            candidate = {"family": qwen4_family.FAMILY, "model": qwen4_family.GGUF_BUILD, "basis": "qwen4_merged_gguf",
+                         "expected_expert_types": ["Q4_K", "Q6_K"]}
+        else:
+            candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
         if candidate is None:
             candidate = _candidate_by_layout(shards, observed_tensor_count, observed_payload, observed_experts)
             if candidate is not None:

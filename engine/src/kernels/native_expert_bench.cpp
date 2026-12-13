@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
+    int64_t H = 0, FF = 0;   // from the layer's gate tensor: [n_embd, n_ff]
     int failures = 0;
     cudaStream_t s;
     cudaStreamCreate(&s);
@@ -74,6 +74,16 @@ int main(int argc, char** argv) {
             for (int r = 0; r < 3; ++r)
                 if (ti.name == "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight") t[r] = &ti;
         if (!t[0] || !t[1] || !t[2]) { std::printf("layer %d: no expert tensors\n", l); ++failures; continue; }
+        if (H == 0) {
+            H = (int64_t) t[0]->shape[0];
+            FF = (int64_t) t[0]->shape[1];
+            if (H <= 0 || FF <= 0 || H % 256 != 0 || FF % 32 != 0) {
+                std::printf("layer %d: expert geometry %lld x %lld is not whole blocks\n", l, (long long) H, (long long) FF);
+                ++failures;
+                continue;
+            }
+        }
+        const int64_t FF_FULL = FF;
         cpu::NativeFmt f;
         std::string err;
         if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF, f, err)) {

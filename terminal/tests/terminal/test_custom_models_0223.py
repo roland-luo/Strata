@@ -264,6 +264,19 @@ class GgufImportPlan(Base):
         (root / "data" / "gguf_fingerprints.json").write_text(json.dumps(table))
         return root
 
+    def test_a_qwen4_gguf_with_its_own_ple_uses_the_file_from_a_folder_pick(self):
+        folder = self.folder("qwen4")
+        weights = folder / "qwen4-local-Q4_K_M.gguf"
+        weights.write_bytes(gguf_fixture(expert_type=12))
+        directory = {"blk.0.hc_attn_down_inject.weight": 30, "blk.39.ffn_gate_exps.weight": 12,
+                     "per_layer_token_embd.weight": 6}
+        with mock.patch.object(models.gguf_preflight, "tensor_types", return_value=directory):
+            plan = models.plan_import(str(folder))
+        self.assertEqual(plan["issues"], [])
+        candidate = plan["candidate_selection"]
+        self.assertEqual((candidate["family"], candidate["model"], candidate["custom"]), ("qwen4-35b-a3b", "UD-Q4_K_XL", True))
+        self.assertEqual(models.import_target(str(folder), plan), str(weights))
+
     def test_a_fine_tuned_qwen38_gguf_with_another_name_size_and_hash_is_accepted_as_the_same_layout(self):
         f = self.folder("q38")
         (f / "My-Flash-Next-Tune-IQ3_S.gguf").write_bytes(gguf_fixture(expert_type=42))

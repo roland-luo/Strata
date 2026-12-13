@@ -8150,13 +8150,13 @@ def _drop_flags(cfg: dict, flags) -> list[str]:
     return gone
 
 
-def qwen4_off_cleaner(a, loop_on: bool):
+def qwen4_off_cleaner(a, loop_on: bool, *, mtp_available: bool = True):
     """The `after_carry` of a Qwen4 setup run: what this run says is OFF is off in the file it writes.  carry_over keeps every key setup does not write, and setup writes the Loop and the draft-layer
     keys only when they are on, so an earlier On came back after `--loop off` / `--mtp off`; the engine then started with `--loop-adapter … --loop-passes 2` / `--mtp … --spec 3` from the stale keys and
     from the Loop flags the app keeps in "user_args" (either spelling).  Said off here (or Loop asked for where the engine has none): the keys, the flags in "args" and in "user_args" go, and an explicit
     `--mtp off` also writes the app's own switch ("mtp": false), which serve reads at every start; a run with no --mtp word is Drafting Auto (the default) and clears that switch, so Off -> Auto works from a host that
     sends no word for Auto.  Loop is opt-in: a run that does not say `--loop on` leaves it off (the app passes `--loop on` for a person who has it on); the draft layer
-    keeps the earlier choice when nothing is said."""
+    keeps the earlier choice when nothing is said. A merged GGUF with no draft layer clears stale sidecar settings even in Auto."""
     def clean(cfg: dict) -> None:
         if cfg.get("arch") != qwen4_family.ARCH:
             return
@@ -8165,12 +8165,12 @@ def qwen4_off_cleaner(a, loop_on: bool):
             for key in (qwen4_family.LOOP_CONFIG_KEY, qwen4_family.LOOP_DIRECT_CONFIG_KEY):
                 cfg.pop(key, None)
             _drop_flags(cfg, frozenset(qwen4_family.ALL_LOOP_FLAGS))
-        if said_mtp == "off":
+        if said_mtp == "off" or not mtp_available:
             for key in (qwen4_family.MTP_CONFIG_KEY, qwen4_family.MTP_MODE_KEY, qwen4_family.MTP_SPEC_CONFIG_KEY):
                 cfg.pop(key, None)
             _drop_flags(cfg, frozenset(draft_layer.MTP_FLAGS))
             cfg["mtp"] = False
-        elif said_mtp != "off" and cfg.get("mtp") is False:
+        elif cfg.get("mtp") is False:
             cfg.pop("mtp", None)                                   # Auto (nothing said, the app sends no word for Auto) or asked for again: the old Off must not hold it off
     return clean
 
@@ -12349,8 +12349,20 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
     qwen4_family.gguf_engine_args (the same for every quant)."""
     qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + model + " file for the engine", model)       # before anything is downloaded
+    merged = None
+    mapped_files = own_file_map(a) if own else {}
+    picked = mapped_files.get("shard1") or _OWN_FIRST
+    if own and custom_requested(a) and picked is not None and ("shard1" in mapped_files or picked.parent == folder):
+        from strata_control.models import qwen4_merged_gguf
+        if qwen4_merged_gguf(picked):
+            if not qwen4_gguf_have(a, picked, None) or not own_gguf_is_whole(picked):
+                fail(f"{picked.name} is not a complete GGUF file", "choose the complete model file")
+            merged = picked
+            if mtp_mode == "on":
+                warn(f"{merged.name} has no MTP draft layer; MTP is off")
+            mtp_mode = "off"
     if ple_asked:
-        warn(f"--ple does not apply to {model}: its second file holds the PLE table")
+        warn(f"--ple does not apply to {model}: " + ("the GGUF supplies its own PLE table" if merged else "its second file holds the PLE table"))
     kv = kv or qwen4_family.kv_default(model)
     kv_wanted = kv
     kv, _stepped = qwen4_fit.kv_step_down(model, ctx, vram_gib if not unified else None, ram_gib, kv=kv, chosen=bool(getattr(a, "kv", None)), unified=unified, mtp=mtp_mode != "off", loop=loop_on, ready=qwen4_family.kv_choices(qwen4_family.GGUF_BUILD, backend))
@@ -12358,14 +12370,15 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         say("  " + qwen4_fit.kv_step_note(model, kv_wanted, kv, ctx))
     adv = qwen4_gguf_advise(vram_gib if not unified else None, ram_gib, unified=unified, ctx=ctx, vision=vision, mtp=mtp_mode != "off", loop=loop_on, kv=kv, build=model)
     say()
-    say(f"  {qwen4_family.gguf_about(model)}.")
+    say(f"  Using the model and PLE table in {merged.name}." if merged else f"  {qwen4_family.gguf_about(model)}.")
     for w in adv["warnings"]:
         warn(w)
     left = 0.0
-    roles = ["shard1", "shard2", "mmproj"]                                        # the drafter is built, not downloaded (qwen4_gguf_mtp_rt); the picture file comes with the model whatever the box says
+    main_roles = () if merged else ("shard1", "shard2")
+    roles = (*main_roles, "mmproj")                                               # the picture file comes with the model whatever the box says
     files = qwen4_family.gguf_files(model)
     main_here = True                                                                # the model's own two shards are already on the disk: a Load / Prepare of an existing model, not a fresh download
-    for r in ("shard1", "shard2"):
+    for r in main_roles:
         p = folder / files[r][0].rsplit("/", 1)[-1]
         if own and not qwen4_gguf_have(a, p, files[r][1]):
             p = qwen4_gguf_own_file(r, folder, model) or p
@@ -12381,7 +12394,10 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             part = p.with_name(p.name + ".part")
             left += (qwen4_gguf_bytes(r, model) - (part.stat().st_size if part.is_file() else 0)) / 1e9
     data0, _ = data_folder_for(a)
-    prep = qwen4_prepared_folder(a, folder, own, data0, model)       # the files the install makes: not in the person's own folder unless asked
+    if merged and not getattr(a, "prepared_beside_files", False):
+        prep = data0 / "models" / qwen4_family.FAMILY / "prepared" / tag.lower()
+    else:
+        prep = qwen4_prepared_folder(a, folder, own, data0, model)
     rt_home = folder if (folder / qwen4_family.gguf_mtp_rt_name(model) / "dense.bin").is_file() else prep
     mtp_rt_name = qwen4_family.gguf_mtp_rt_name(model)                # mtp-rt (the BF16 route), mtp-rt-blk40 for a build whose draft layer is in its file
     prep_need = 0.0                                                  # what lands in `prep` (a folder of Strata's own when the person's files stay untouched)
@@ -12416,16 +12432,16 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if meta.get("component") != "missing":
         ok(f"engine: {Path(eng) / qwen4_family.EXE}")
 
-    step(5, f"downloading {fam['title']} {model}")
+    step(5, f"checking {merged.name}" if merged else f"downloading {fam['title']} {model}")
     trunk_was = prep / qwen4_family.gguf_trunk_view(model)
     shard1_was = folder / qwen4_family.gguf_files(model)["shard1"][0].rsplit("/", 1)[-1]
     split_was = qwen4_family.gguf_split_args(model)
     tied = shard1_was.is_file() and trunk_was.is_file() and prepared_files.source_state(trunk_was, shard1_was, split_was) == "same"      # the trunk view was cut from this file as it is now
-    shard1 = qwen4_gguf_fetch(a, "shard1", folder, own, model, patch=mtp_mode != "off")
+    shard1 = merged or qwen4_gguf_fetch(a, "shard1", folder, own, model, patch=mtp_mode != "off")
     if tied and shard1 == shard1_was and prepared_files.source_state(trunk_was, shard1, split_was) == "changed" and model in qwen4_family.GSQ_BUILDS and _shard_is_pinned(shard1, model):
         # only the draft layer (blk.40, which the trunk view leaves out) changed in a GSQ-RCO file that was brought to the new draft layer: the trunk view is still exactly what it was cut from
         prepared_files.stamp(trunk_was, "qwen4_split_gguf", version=prepared_files.version_of(trunk_was), source=prepared_files.source_identity(shard1, split_was))
-    shard2 = qwen4_gguf_fetch(a, "shard2", folder, own, model)
+    shard2 = merged or qwen4_gguf_fetch(a, "shard2", folder, own, model)
     mmproj = None
     try:                                                                  # always downloaded with the model (owner): the Read pictures box only decides USE
         mmproj = qwen4_gguf_fetch(a, "mmproj", folder, own, model)
@@ -12433,7 +12449,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         warn("the picture reader could not be fetched: pictures are off (run this again when it can, or put the file in " + str(folder) + ")")
     if not vision:
         mmproj = None                                                     # fetched for later; not used while the person has pictures off
-    ok(f"model files: {shard1.name}, {shard2.name}")
+    ok(f"model file: {merged.name} (includes PLE)" if merged else f"model files: {shard1.name}, {shard2.name}")
 
     step(6, "preparing the model for Strata")
     data, _ = data_folder_for(a)
@@ -12487,7 +12503,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg["env"] = {**(cfg.get("env") or {}), **run_env}
     if own:                                                            # the person's own folder: remembered, so a later load or a setting change uses the same files again (the model view is in Strata's folder now)
         cfg["own_gguf_dir"] = str(folder)
-        mapped_files = own_file_map(a)
+        if merged:
+            mapped_files.update(shard1=merged, shard2=merged)
         if mapped_files:
             cfg["own_gguf_files"] = {r: str(p) for r, p in mapped_files.items()}
     if loop_path is not None:
@@ -12515,7 +12532,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if a.browser is not None:
         cfg["open_browser"] = a.browser
     cfg_path = home() / f"strata-{tag.lower()}.json"
-    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on))
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None,
+                       explicit_args(a), after_carry=qwen4_off_cleaner(a, loop_on, mtp_available=merged is None))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
     say()

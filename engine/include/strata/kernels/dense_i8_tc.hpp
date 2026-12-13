@@ -22,7 +22,8 @@ bool dense_i8_tc_supported();
 /// True when `ggml_type` is supported by dense_i8_tc (Q8_0=8, Q4_K=12, Q5_K=13, Q6_K=14, IQ4_XS=23).
 bool dense_i8_tc_type_ok(int ggml_type) noexcept;
 
-/// True when STRATA_DENSE_I8_TC is enabled for decode verify (default ON on sm_80+ for T >= 4; =0 disables).
+/// True when STRATA_DENSE_I8_TC is enabled for decode verify (default ON on sm_80+; native_mmvq uses T >= 9, the q4_lite
+/// Qwen4 sm_86 build T >= 2; =0 disables).
 bool dense_i8_tc_decode_enabled();
 
 /// True when STRATA_PREFILL_DENSE_I8_TC is enabled for prompt prefill (default ON on sm_80+; =0 disables).

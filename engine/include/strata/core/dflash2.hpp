@@ -49,6 +49,10 @@ public:
 
     /// Reads the pack (tools/dflash2_pack.py) to the GPU `device` and allocates the ring and the buffers.
     bool load(const std::string& pack_path, int device, std::string& err);
+    /// Add the BF16 selector from the original pack before sizing the expert cache. The two packs must share every other tensor.
+    bool load_retry_selector(const std::string& primary, const std::string& secondary, double confidence, std::string& err);
+    struct RetryStats { int64_t attempts = 0, wins = 0; double ms = 0; };
+    RetryStats retry_stats() const { return retry_stats_; }
     /// The target's embedding and head (and the draft vocabulary file, "" or missing: the whole head).
     /// `head_device` >= 0 and not this card's: the head sits on another card (a layer split's last stage); the draft vocabulary's rows are gathered there and
     /// copied over once, so the drafter can sit on the first stage's card.
@@ -195,6 +199,9 @@ private:
     cudaStream_t cs_ = nullptr;
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;
+    uint16_t* retry_books_ = nullptr;
+    double retry_confidence_ = 0;
+    RetryStats retry_stats_;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
     float* landing_ = nullptr;
     float* dpend_ = nullptr;        ///< pinned host: deferred taps, row = position % kRing2048

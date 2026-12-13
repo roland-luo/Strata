@@ -1286,6 +1286,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(kv_stream_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_stream_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_stream_parity COMMAND kv_stream_parity)
+  if(STRATA_ENABLE_CUDA)
+    add_test(NAME kv_stream_parity_page4 COMMAND kv_stream_parity --int8)
+    set_tests_properties(kv_stream_parity_page4 PROPERTIES ENVIRONMENT "STRATA_KV_RESOLVE_PAGE4=1")
+  endif()
 
   # #2403: the verify window's KV calls on a streamed layer and on a ring (steps appends with the host copy, batched
   # resolve + attention, plain launches and graph replays), q4_0 / int8 / K8V4 (GPU, synthetic, no model).

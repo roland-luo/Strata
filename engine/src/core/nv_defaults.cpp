@@ -92,6 +92,18 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_QFUSE", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
+            // 2026-12-09: the coalesced INT8 Tensor Core window from T=2 stays opt-in.  With the arm fixed to really set the
+            // threshold (an earlier sweep passed a non-numeric value, so it measured HC-only), the RTX 3080 20 GB / UD-Q5_K_XL
+            // 8K mixed workload (3 interleaved rounds, 512 tokens) decoded 140.4 tok/s median against 156.1 for the MMVQ
+            // windows at T=2..8, and a 130,424-token prompt (2 rounds) measured 155.4 against 152.9, inside the run-to-run
+            // spread.  The code default stays 9; STRATA_DENSE_I8_TC_MIN_T=2 opts in.
+            // On the same card and model: the q4 HC-Q8 down kernel and its cluster up read (STRATA_HC_Q8_Q4) decode 197.3 tok/s median / 194.5 pooled
+            // against 190.9 / 189.9 on the 12 requests x 256 tokens short sweep.  In a quiet window the 8K mixed decode is 1.115x (184.4 vs
+            // 173.5 pooled, 3 interleaved rounds) and 130K is 1.042x (2 rounds; qa +3.6, summary +4.7, code +4.3).  The same 120 grounded
+            // registry questions scored 100/120 against 102/120 (paired -1.7 points, 95% CI [-8.9, +5.7], no_answer errors 0 on both).
+            // T=1..7 and the q8_1 image are bit-identical to the released read; T=8 differs by 1 ULP (1.19e-7, 3e-9 relative).
+            // STRATA_HC_Q8_Q4=0 restores the released read.
+            t.push_back({"STRATA_HC_Q8_Q4", "1"});
         }
 #endif
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
@@ -265,7 +277,7 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
     const int cc = strata::cc_of(major, minor);
     const int mj = cc / 10, mn = cc % 10;
     std::vector<std::string> set;
-    bool fetch_set = false, split_set = false;
+    bool fetch_set = false, split_set = false, hc_set = false;
     for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
 #if defined(_WIN32)
@@ -276,6 +288,7 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
         set.push_back(kv.first);
         if (kv.first == "STRATA_ADAPT_FETCH") fetch_set = true;
         if (kv.first == "STRATA_GDN_SPLIT") split_set = true;
+        if (kv.first == "STRATA_HC_Q8_Q4") hc_set = true;
     }
     adapt_fetch_default_flag() = fetch_set;
     gdn_split_default_flag() = split_set;
@@ -283,16 +296,18 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
         const bool sm86 = mj == 8 && mn == 6;
         const bool sm89 = mj == 8 && mn == 9;
         const bool sm121 = mj == 12 && mn == 1;
-        // sm_86 / sm_89 / sm_70 / sm_60: bit-exact switches.  sm_121: the fused prompt path and the FP4-activation NVFP4 prompt round differently from the
+        // sm_86 has one rounding-level switch in the q4_lite Qwen4 block (HC_Q8_Q4); the rest, and sm_89 / sm_70 / sm_60,
+        // are bit-exact.  sm_121: the fused prompt path and the FP4-activation NVFP4 prompt round differently from the
         // paths they replace (24 of 24 greedy answers were identical on the Spark; no KL run), so the line does not say "exact".
         const bool sm120 = mj == 12 && mn == 0;
         const bool sm70 = mj == 7 && (mn == 0 || mn == 2);
         // ADAPT_FETCH (a card of 16 GiB or less) is not bit-exact either: the line then says so and names its own way back
-        std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept%s): ",
-                     sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm121 ? "sm_121 (GB10)" : sm120 ? "sm_120 (Blackwell)" : sm70 ? "sm_70 (Volta)" : "sm_60 (Pascal)", set.size(), sm121 || fetch_set ? "" : "exact ",
+        std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept%s%s): ",
+                     sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm121 ? "sm_121 (GB10)" : sm120 ? "sm_120 (Blackwell)" : sm70 ? "sm_70 (Volta)" : "sm_60 (Pascal)", set.size(), sm121 || fetch_set || hc_set ? "" : "exact ",
                      sm86 ? "STRATA_SM86_PERF" : sm89 ? "STRATA_SM89_PERF" : sm121 ? "STRATA_SM121_PERF" : sm120 ? "STRATA_SM120_PERF" : sm70 ? "STRATA_SM70_PERF" : "STRATA_SM60_PERF",
                      sm89 || sm121 || sm120 || sm70 ? ", as does STRATA_DEFAULTS=026" : "",
-                     fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "");
+                     fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "",
+                     hc_set ? "; HC_Q8_Q4 rounds differently, =0 turns it off" : "");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");
     }

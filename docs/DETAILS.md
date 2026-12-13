@@ -1318,6 +1318,8 @@ measured. "Exact" means the 10-prompt and 4K/20K identity gate with the switch o
 | `STRATA_EXPDEC=1` ([EXPERTDEC.md](EXPERTDEC.md)) | Gate/up of the window's resident experts with the q8_1 rows in shared memory | Exact |
 | `STRATA_SIDE_MIXER=1/2` | The mixer's input-only work on graph branches | Exact; on by default on sm_86, sm_60 and 12.0 |
 | `STRATA_B6_MMVQ_ROWS=1` | Exact multi-column MMVQ reusing the activation fragment across rows | Exact; on by default on sm_86 and sm_60 |
+| `STRATA_DENSE_I8_TC_MIN_T=2` | The coalesced INT8 Tensor Core dense GEMM (decode / verify) from a two-token window up; the code default is 9. Not on by default: on an RTX 3080 20 GB with UD-Q5_K_XL the 8K mix decoded 140.4 tok/s median against 156.1 for the MMVQ windows, and a 130,424-token prompt 155.4 against 152.9 (2 rounds, inside the spread) | Rounding level (1e-4 relative RMS against `native_mmvq`) |
+| `STRATA_HC_Q8_Q4=1` | The q4 HC-Q8 down kernel and its cluster up read for the Qwen4-35B-A3B hidden state; `=0` keeps the released HC-Q8 read | Rounding level (T=8 only, 1 ULP; T=1..7 and the q8_1 image are bit-identical); on by default in the q4_lite Qwen4 CUDA sm_86 build |
 | `STRATA_QSA_SPLIT_ATTN=1` | Decode attention split across blocks on the int8 mma path (sm_80+, int8 KV) | Rounding level |
 | `STRATA_HC_UPMIX=1` | Hyper-connection up projection and `gr_mix_r` in one kernel (sm_80+) | Exact |
 | `STRATA_PROMPT_ATTN_IMMA` | Int8-KV prompt attention on INT8 tensor cores | Rounding level. On by default since 0.2.7 on NVIDIA Ampere and newer (+1.1% to +1.8% prompt at 8K/16K on an RTX PRO 5000 and 2x RTX A4000); `=0` brings the 0.2.6 kernel back. |
@@ -1558,8 +1560,8 @@ decode, but their greedy output was not yet shown identical to 0.1.75.1, so they
   other sm_120 tiles), the prompt scratch placement `STRATA_PF_HC_REGION`, and the drafting / batching changes (`STRATA_SUFFIX_V2`,
   `STRATA_SUFFIX_SHADOW`, `STRATA_BATCH_WIDE_DF2`, `STRATA_BATCH_ASYNC_COMMIT`, `STRATA_SOLO_DF2_DEFER`).
 - Opt-in by their own switch, because they round differently from the released kernels: the Ozaki 3xFP16 QSA scorer
-  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`) and the q4 HC-Q8 down / cluster up read (`STRATA_HC_Q8_Q4=1`,
-  `STRATA_HC_Q8_FAST`).
+  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`) and the q4 HC-Q8 down / cluster up read
+  (`STRATA_HC_Q8_FAST`; `STRATA_HC_Q8_Q4` is the same read and is on by default in the q4_lite Qwen4 sm_86 build, `=0` turns it off).
 - On everywhere (correctness fixes): DFlash2's causal masking on Qwen4 and the stricter check that a DFlash2 pack matches its target.
 - strata-q4-lite: the NVIDIA speed path (`STRATA_NV_Q4=1` / `STRATA_BW_Q4=1`) exists only in a build with `-DQ4LITE_BW_Q4=ON` (CMake default
   OFF). The CUDA 13 packages (Windows and Linux) are built with it, so an RTX 50 / RTX PRO 6000 owner can opt in; with neither switch set

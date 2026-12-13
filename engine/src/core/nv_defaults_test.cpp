@@ -241,8 +241,14 @@ int main() {
         CHECK(find(a, "STRATA_GR_UP75") && *find(a, "STRATA_GR_UP75") == "1");
 #ifdef STRATA_Q4_OPT
         CHECK(find(a, "STRATA_QFUSE") && *find(a, "STRATA_QFUSE") == "1");
+        // 2026-12-09: the coalesced INT8 Tensor Core window from T=2 stays opt-in (8K: 140.4 vs 156.1 tok/s median)
+        CHECK(!find(a, "STRATA_DENSE_I8_TC_MIN_T"));
+        // 2026-12-09: the q4 HC-Q8 down / cluster up read (same card and model: 197.3 vs 190.9 tok/s median, 8K +11.5%, 130K +4.2%)
+        CHECK(find(a, "STRATA_HC_Q8_Q4") && *find(a, "STRATA_HC_Q8_Q4") == "1");
 #else
         CHECK(!find(a, "STRATA_QFUSE"));   // #6583: opt-in on sm_86 (conflicts with GR_UP75 + 1-token self_commit)
+        CHECK(!find(a, "STRATA_DENSE_I8_TC_MIN_T"));
+        CHECK(!find(a, "STRATA_HC_Q8_Q4"));
 #endif
         CHECK(find(p, "STRATA_ADAPT_NOWAIT") && *find(p, "STRATA_ADAPT_NOWAIT") == "1");
         CHECK(find(p, "STRATA_ADAPT_LAG") && *find(p, "STRATA_ADAPT_LAG") == "2");

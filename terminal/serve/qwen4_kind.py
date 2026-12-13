@@ -257,7 +257,7 @@ def sycl_drafter_cfg(cfg: dict, announce: bool = True, exe: str | None = None) -
 def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: bool = True) -> list:
     """The flags to add to the generic start's arguments, and the arguments `base_args` without a picture reader the engine cannot use: returns the full list.  The sidecar (Auto and On
     pass it; Off or no key: nothing) and the Loop file (only when its key is there) go in as qwen4_family says; pictures stay only on an engine that reads them."""
-    from strata_control import qwen4_family
+    from strata_control import drafting, qwen4_family
     cfg = sycl_drafter_cfg(cfg, announce, exe)                                   # Intel Arc: no drafter where the rules of qwen4_fit say plain (every other backend: cfg itself)
     args = list(base_args)
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
@@ -282,13 +282,12 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
     mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)
     df2_active = any(args[i] == "--draft" and i + 1 < len(args) and args[i + 1] == "dflash2" for i in range(len(args)))
-    if draft_layer_off(cfg):                                            # the draft layer is OFF (the app's switch "mtp": false, or the mode word): authoritative over a sidecar key or flags an earlier On left behind
+    if draft_layer_off(cfg):
         mtp = None
-        if df2_active:
-            from strata_control import drafting
+        if df2_active and drafting.normalize(cfg.get("drafting")) != "dflash2":
             args = _without(drafting.strip_draft_flags(args), ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
             df2_active = False
-        elif any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
+        elif not df2_active and any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
             args = _without(args, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
     if df2_active:
         mtp = None
@@ -308,7 +307,6 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     if qwen4_family.loop_drops_mtp(build, be, loop_file and Path(str(loop_file)).is_file() and loop_file):       # the GGUF build's Loop is on: no --mtp (Q4-LOOP has not run the drafter with the Loop on this engine yet)
         had = "--mtp" in args or bool(mtp) or df2_active
         if df2_active:
-            from strata_control import drafting
             args = drafting.strip_draft_flags(args)
             df2_active = False
             if announce:

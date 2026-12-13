@@ -2420,7 +2420,9 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             name = known_name_of_file(args) or FILE_FITS_AS        # a file that is exactly a known set gets that set's table entry; any other the general defaults
     if not supported_model(name, family, named=normalize(cfg.get("drafting")) == "dflash2", pack=named_pack):     # another model: its drafting is not this choice's business (Swift, NVFP4, Qwen3.6, the Coder under Auto...)
         asked = normalize(cfg.get("drafting"))
-        if asked == "off" or cfg.get("mtp") is False:            # no drafter for this model (its draft layer is off, or a feed model whose entry says drafter: none): say so, start none
+        # A Qwen4 import can lack MTP and still run an explicitly selected external drafter.
+        q4_dflash2 = asked == "dflash2" and is_qwen4_model(name, family, args=args, cfg=cfg)
+        if asked == "off" or (cfg.get("mtp") is False and not q4_dflash2):
             # "mtp": false: the server's own draft-layer step takes the layer out (and says so); "drafting": "off" alone: taken out here
             cfg["args"] = strip_draft_flags(args) if cfg.get("mtp") is False else strip_mtp_flags(strip_draft_flags(args))
             return Decision(asked, "off")
@@ -2428,7 +2430,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             cfg["mtp"] = False                                    # Intel Arc: the build does not fit the card with the drafter the person named: plain + lookup, never a drafter that changes the answers
             cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
             return Decision(asked, "off", QWEN4_SYCL_NOFIT)
-        if asked == "dflash2" and is_qwen4_model(name, family, args=args, cfg=cfg):
+        if q4_dflash2:
             data = Path(data_dir) if data_dir else (data_dir_of(args) or default_data_dir())
             tier = is_qwen4_strata_tier(name, args=args, cfg=cfg, backend=backend)
             if sycl_tier_df2_unflagged(backend, engine, tier):          # Intel Arc: no --draft-fallback / --mtp-draft-vocab in this engine: what Auto starts, and the person is told
@@ -2446,7 +2448,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             blocked_q4 = (request_count(clean_args, slots) > 1) if tier else (
                 blocked_by(clean_args, split=split, slots=slots, named=True, backend=backend) or form == FORM_NONE
             )
-            q4_mtp_here = True if cfg.get("qwen4_mtp") else mtp_ready(args)
+            q4_mtp_here = cfg.get("mtp") is not False and (bool(cfg.get("qwen4_mtp")) or mtp_ready(args))
             tap = custom_tap(cfg) or _flag_value(mine, "--draft-tap") or QWEN4_TAP
             decision = decide("dflash2", model_name=name, family=family, data_dir=data, backend=backend, archs=archs,
                               mtp_here=q4_mtp_here, blocked=blocked_q4, vocab_here=vocab is not None,

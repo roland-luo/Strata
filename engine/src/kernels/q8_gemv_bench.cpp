@@ -26,6 +26,10 @@ const Shape SHAPES[] = {
     {"QSA q 2560->12288", 2560, 12288},    {"QSA k/v 2560->512", 2560, 512},    {"HC down 10240->320", 10240, 320},
     {"HC up 320->10240", 320, 10240},      {"shared gate/up 2560->640", 2560, 640}, {"shared down 640->2560", 640, 2560},
     {"head 2560->248320", 2560, 248320},
+    {"Qwen4 qkv 2048->8192", 2048, 8192},  {"Qwen4 ssm/attn out 4096->2048", 4096, 2048},
+    {"Qwen4 HC down 8192->256", 8192, 256}, {"Qwen4 HC up 256->8192", 256, 8192},
+    {"Qwen4 shared 2048->512", 2048, 512}, {"Qwen4 shared down 512->2048", 512, 2048},
+    {"Qwen4 head 2048->248320", 2048, 248320},
 };
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(1); }

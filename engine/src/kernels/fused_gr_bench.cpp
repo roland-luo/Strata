@@ -6,6 +6,7 @@
 // cold in the engine) and prints the per-stage split (norm / down / up) from the GPU stamps.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
 
@@ -65,7 +66,9 @@ int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
     const int t_lo = argc > 2 ? std::atoi(argv[2]) : 1, t_hi = argc > 3 ? std::atoi(argv[3]) : 6;
     const int cold_sets = argc > 4 ? std::atoi(argv[4]) : 0;
-    const int N = 2560, HC = 4, D = N * HC, LR = 320, TM = K::kFusedGrMaxT;
+    const char* dump_dir = argc > 5 ? argv[5] : nullptr;   // optional: write each Q8 read's outputs for a two-run comparison
+    const int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc;
+    const int D = N * HC, LR = (int) strata::core::kCompiledGeometry.hc_lr, TM = K::kFusedGrMaxT;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto fill = [&](std::vector<float>& v, float sc) { for (auto& x : v) x = sc * nd(rng); };
@@ -216,8 +219,17 @@ int main(int argc, char** argv) {
                     qn += std::pow(d * (int8_t) b[4 + j] - ref, 2); qd2 += ref * ref;
                 }
             }
-            std::printf("Q8 vs bf16 T %d apply %d | rel rms lo %.4f mixed %.4f | max |dR,dinject| %.3g | q8_1 image vs mixed rel rms %.4f | hash %016llx\n", T, apply,
+            std::printf("Q8 vs bf16 T %d apply %d | rel rms lo %.6f mixed %.6f | max |dR,dinject| %.3g | q8_1 image vs mixed rel rms %.6f | hash %016llx\n", T, apply,
                         std::sqrt(num / den), std::sqrt(nm / dm), rn, std::sqrt(qn / qd2), hq);
+            if (dump_dir != nullptr) {   // compare two builds' Q8 reads element by element
+                char path[4096];
+                std::snprintf(path, sizeof(path), "%s/q8-T%d-a%d.bin", dump_dir, T, apply);
+                if (FILE* f = std::fopen(path, "wb")) {
+                    std::fwrite(o[1].data(), sizeof(float), o[1].size(), f);
+                    std::fwrite(img.data(), 1, img.size(), f);
+                    std::fclose(f);
+                }
+            }
             if (!(std::sqrt(num / den) < 0.01) || !(std::sqrt(nm / dm) < 0.01)) {   // 8-bit rounding is ~0.002; a wrong read is order 1
                 std::printf("Q8 vs bf16 T %d apply %d: error too large\n", T, apply);
                 ++failures;

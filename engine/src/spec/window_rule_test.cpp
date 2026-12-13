@@ -44,6 +44,11 @@ int old_rule(const WindowRuleIn& in) {
 int main() {
     std::printf("window_rule_test\n");
     const float p[8] = {0.9f, 0.8f, 0.3f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
+    const float retry[] = {0.9f, 0.8f, 0.8f, 0.59f};
+    check(df2_confident_drafts(p, 5, 0.35) == 2, "DFlash2 retry stops at the first low cumulative confidence");
+    check(df2_confident_drafts(retry, 4, 0.35) == 3, "DFlash2 BF16 selector can extend a primary proposal");
+    check(df2_confident_drafts(p, 2, 0.35) == 2, "DFlash2 retry keeps a full proposal");
+    check(df2_confident_drafts(p + 2, 1, 0.35) == 0, "DFlash2 retry can return no confident proposal");
     {   // 1. the table
         WindowRuleIn in;
         in.use_mtp = true; in.draft_on = true; in.cap = 6; in.start = 6; in.dprob = p; in.chain_rows = 1;
